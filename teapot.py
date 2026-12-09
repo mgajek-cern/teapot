@@ -106,7 +106,6 @@ async def verify_token(request):
 
 # --- userinfo enrichment (Design-006): username and entitlements for IdPs that
 # keep them out of the access token (EGI Check-in, LS AAI). Opt-in per profile.
-USERINFO_ENABLED = config["Teapot"].getboolean("userinfo", fallback=False)
 USERINFO_URL = (_discovery or {}).get("userinfo_endpoint")
 _USERINFO_TIMEOUT = config["Teapot"].getfloat("userinfo_timeout", fallback=5.0)
 REQUIRED_ENTITLEMENTS = {
