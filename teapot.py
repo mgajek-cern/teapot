@@ -78,24 +78,25 @@ for _attempt in range(1, _DISCOVERY_RETRIES + 1):
 _jwk_client = PyJWKClient(JWKS_URL)
 
 
-def verify_token(request):
-    auth = request.headers.get("authorization", "")
-    if not auth.lower().startswith("bearer "):
+async def verify_token(request):
+    """Verify the bearer JWT offline; return (claims, token)."""
+    scheme, _, token = request.headers.get("authorization", "").partition(" ")
+    token = token.strip()
+    if scheme.lower() != "bearer" or not token:
         raise HTTPException(status_code=401, detail="No bearer token")
-    token = auth.split(None, 1)[1]
     try:
-        signing_key = _jwk_client.get_signing_key_from_jwt(token).key
+        signing_key = (await anyio.to_thread.run_sync(_jwk_client.get_signing_key_from_jwt, token)).key
         claims = jwt.decode(
             token,
             signing_key,
             algorithms=["RS256"],
             issuer=TRUSTED_ISS,
-            options={"verify_aud": False},  # aud checked in root()
+            options={"verify_aud": False, "require": ["exp", "iss", "sub"]},  # aud checked in root()
         )
     except jwt.PyJWTError as e:
         logger.warning("JWT verification failed: %s", e)
-        raise HTTPException(status_code=401, detail=f"Invalid token: {e}")
-    return claims
+        raise HTTPException(status_code=401, detail="Invalid bearer token")
+    return claims, token
 
 
 # --- userinfo enrichment (Design-006): username and entitlements for IdPs that
@@ -110,7 +111,8 @@ REQUIRED_ENTITLEMENTS = {
 }
 SUB_MAPPING_FILE = config["Teapot"].get("sub_mapping_file", fallback=None)
 _POSIX_USER = re.compile(r"[a-z_][a-z0-9_.-]{0,31}")
-_userinfo_cache = {}  # sha256(token) -> (exp, userinfo)
+_USERINFO_CACHE_MAX = 1000
+_userinfo_cache = {}  # sha256(token) -> (exp, userinfo), insertion-ordered
 
 
 def _is_posix(name):
@@ -121,7 +123,11 @@ def _entitlements(d):
     value = d.get("entitlements") or d.get("eduperson_entitlement")
     if value is None:
         return []
-    return value.split() if isinstance(value, str) else list(value)
+    if isinstance(value, str):
+        return value.split()
+    if isinstance(value, list) and all(isinstance(v, str) for v in value):
+        return value
+    raise HTTPException(status_code=401, detail="Invalid entitlement claim")
 
 
 def sub_override(sub, iss):
@@ -161,10 +167,12 @@ async def fetch_userinfo(token, sub, exp):
     if not isinstance(info, dict) or info.get("sub") != sub:
         logger.warning("userinfo sub mismatch for sub=%s", sub)
         raise HTTPException(status_code=403, detail="userinfo sub mismatch")
-    if len(_userinfo_cache) > 1000:
+    if len(_userinfo_cache) >= _USERINFO_CACHE_MAX:
         for k in [k for k, (e, _) in _userinfo_cache.items() if e <= now]:
             del _userinfo_cache[k]
-    _userinfo_cache[key] = (float(exp or now + 300), info)
+        while len(_userinfo_cache) >= _USERINFO_CACHE_MAX:
+            del _userinfo_cache[next(iter(_userinfo_cache))]  # drop oldest
+    _userinfo_cache[key] = (float(exp), info)
     return info
 
 
@@ -1285,18 +1293,16 @@ def get_encoding_from_headers(headers):
 )
 async def root(request: Request):
     """
-    Root endpoint. Authenticates the bearer token by verifying its JWT
-    signature offline against the trusted OP's JWKS (no /userinfo or
-    introspection call), then proxies the request to the user's
-    Storm-WebDAV instance.
+    Root endpoint. Verifies the bearer JWT offline against the trusted OP's
+    JWKS (signature, iss, exp; optional audience), maps it to a local user,
+    then proxies the request to that user's StoRM-WebDAV instance.
 
-    Offline verification is required because FTS presents RFC 8693
-    token-exchanged tokens: these are valid signed JWTs but are not
-    "live-session" tokens, so Keycloak's /userinfo and /introspect both
-    reject them. WLCG storage endpoints validate such tokens offline.
+    Offline verification is needed because FTS presents RFC 8693
+    token-exchanged tokens: on EGI Check-in these are valid signed JWTs, but
+    userinfo returns 401 and introspection reports active=false.
     """
     # --- authenticate: verify JWT signature + iss + exp offline ---
-    claims = verify_token(request)
+    claims, token = await verify_token(request)
 
     sub = claims.get("sub")
     iss = claims.get("iss")
@@ -1335,7 +1341,6 @@ async def root(request: Request):
                 not _is_posix(preferred_username)
                 or (REQUIRED_ENTITLEMENTS and not entitlements)
             ):
-                token = request.headers["authorization"].split(None, 1)[1]
                 info = await fetch_userinfo(token, sub, claims.get("exp"))
                 if not _is_posix(preferred_username):
                     preferred_username = info.get("preferred_username")
