@@ -39,43 +39,48 @@ from vo_mapping import VOMapping
 config = configparser.ConfigParser(interpolation=configparser.ExtendedInterpolation())
 config.read("/etc/teapot/config.ini")
 
-# Tokens are verified offline against the JWKS of the first trusted OP.
+# Opt-in: verify JWTs offline (JWKS of the first trusted OP) instead of flaat.
+OFFLINE_VERIFICATION = config["Teapot"].getboolean("offline_verification", fallback=False)
+USERINFO_ENABLED = config["Teapot"].getboolean("userinfo", fallback=False)
 TRUSTED_ISS = config["Teapot"]["trusted_OP"].split(",")[0].strip()
 
 _DISCOVERY_RETRIES = 12
 _DISCOVERY_INTERVAL_SEC = 5
 
 _discovery = None
-for _attempt in range(1, _DISCOVERY_RETRIES + 1):
-    try:
-        _discovery = requests.get(
-            f"{TRUSTED_ISS.rstrip('/')}/.well-known/openid-configuration",
-            timeout=10,
-            verify="/etc/ssl/certs/ca-certificates.crt",
-        ).json()
-        JWKS_URL = _discovery["jwks_uri"]
-        break
-    except Exception:
-        if _attempt == _DISCOVERY_RETRIES:
-            logging.getLogger(__name__).critical(
-                "Failed to discover jwks_uri from %s/.well-known/openid-configuration "
-                "after %d attempts",
-                TRUSTED_ISS.rstrip("/"),
+JWKS_URL = None
+if OFFLINE_VERIFICATION or USERINFO_ENABLED:
+    for _attempt in range(1, _DISCOVERY_RETRIES + 1):
+        try:
+            _resp = requests.get(
+                f"{TRUSTED_ISS.rstrip('/')}/.well-known/openid-configuration",
+                timeout=10,
+                verify="/etc/ssl/certs/ca-certificates.crt",
+            )
+            _resp.raise_for_status()
+            _discovery = _resp.json()
+            JWKS_URL = _discovery["jwks_uri"]
+            break
+        except Exception:
+            if _attempt == _DISCOVERY_RETRIES:
+                logging.getLogger(__name__).critical(
+                    "Failed to discover %s/.well-known/openid-configuration after %d attempts",
+                    TRUSTED_ISS.rstrip("/"),
+                    _DISCOVERY_RETRIES,
+                    exc_info=True,
+                )
+                raise
+            logging.getLogger(__name__).warning(
+                "OIDC discovery attempt %d/%d failed for %s, retrying in %ds",
+                _attempt,
                 _DISCOVERY_RETRIES,
+                TRUSTED_ISS.rstrip("/"),
+                _DISCOVERY_INTERVAL_SEC,
                 exc_info=True,
             )
-            raise
-        logging.getLogger(__name__).warning(
-            "jwks_uri discovery attempt %d/%d failed for %s, retrying in %ds",
-            _attempt,
-            _DISCOVERY_RETRIES,
-            TRUSTED_ISS.rstrip("/"),
-            _DISCOVERY_INTERVAL_SEC,
-            exc_info=True,
-        )
-        time.sleep(_DISCOVERY_INTERVAL_SEC)
+            time.sleep(_DISCOVERY_INTERVAL_SEC)
 
-_jwk_client = PyJWKClient(JWKS_URL)
+_jwk_client = PyJWKClient(JWKS_URL) if OFFLINE_VERIFICATION else None
 
 
 async def verify_token(request):
@@ -228,6 +233,12 @@ security = HTTPBearer()
 flaat.set_access_levels([AccessLevel("user", HasSubIss())])
 
 flaat.set_trusted_OP_list(config["Teapot"]["trusted_OP"].split(", "))
+
+
+def _authenticate(func):
+    """flaat by default; offline JWT verification if offline_verification = true."""
+    return func if OFFLINE_VERIFICATION else flaat.is_authenticated()(func)
+
 
 # logging
 logging.basicConfig(
@@ -1279,30 +1290,27 @@ def get_encoding_from_headers(headers):
 
 @app.api_route(
     "/{filepath:path}",
-    methods=[
-        "HEAD",
-        "GET",
-        "PUT",
-        "POST",
-        "DELETE",
-        "PROPFIND",
-        "MKCOL",
-        "COPY",
-        "MOVE",
-    ],
+    methods=["HEAD", "GET", "PUT", "POST", "DELETE", "PROPFIND", "MKCOL", "COPY", "MOVE"],
 )
+@_authenticate
 async def root(request: Request):
     """
-    Root endpoint. Verifies the bearer JWT offline against the trusted OP's
-    JWKS (signature, iss, exp; optional audience), maps it to a local user,
-    then proxies the request to that user's StoRM-WebDAV instance.
+    Root endpoint. Authenticates the bearer token with flaat (default) or, with
+    offline_verification = true, verifies the JWT offline against the trusted
+    OP's JWKS (signature, iss, exp; optional audience). Then maps it to a local
+    user and proxies the request to that user's StoRM-WebDAV instance.
 
-    Offline verification is needed because FTS presents RFC 8693
+    Offline verification is needed for FTS, which presents RFC 8693
     token-exchanged tokens: on EGI Check-in these are valid signed JWTs, but
     userinfo returns 401 and introspection reports active=false.
     """
-    # --- authenticate: verify JWT signature + iss + exp offline ---
-    claims, token = await verify_token(request)
+    if OFFLINE_VERIFICATION:
+        claims, token = await verify_token(request)
+    else:
+        claims = flaat.get_user_infos_from_request(request)
+        if not claims:
+            raise HTTPException(status_code=403)
+        token = request.headers.get("authorization", "").partition(" ")[2].strip()
 
     sub = claims.get("sub")
     iss = claims.get("iss")
@@ -1341,7 +1349,7 @@ async def root(request: Request):
                 not _is_posix(preferred_username)
                 or (REQUIRED_ENTITLEMENTS and not entitlements)
             ):
-                info = await fetch_userinfo(token, sub, claims.get("exp"))
+                info = await fetch_userinfo(token, sub, claims.get("exp") or time.time() + 300)
                 if not _is_posix(preferred_username):
                     preferred_username = info.get("preferred_username")
                 if not entitlements:
